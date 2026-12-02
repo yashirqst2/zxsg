@@ -3,7 +3,7 @@
 从 zuxiashiguang.com 论坛页面直接提取内容
 包括：标题、百度网盘链接和提取码、解压密码
 
-结果按帖子 tid 保存在 data/threads.json；已成功提取的帖子不会重复处理，
+结果按帖子 tid 保存在 runtime/state/threads.json；已成功提取的帖子不会重复处理，
 失败的帖子下次运行会自动重试。extracted_contents.txt 仅为便于阅读的导出文件。
 
 使用方法:
@@ -22,7 +22,7 @@ from selenium import webdriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from selenium.common.exceptions import TimeoutException, NoSuchElementException, WebDriverException, NoAlertPresentException
+from selenium.common.exceptions import TimeoutException, WebDriverException, NoAlertPresentException
 
 from common.browser import create_driver, env_headless, safe_get
 from common.config import LINKS_FILE
@@ -33,6 +33,14 @@ from common.store import ThreadStore, thread_id, now, EXPORT_FILE
 LOGIN_URL = "https://www.zuxiashiguang.com/member.php?mod=logging&action=login"
 LOGIN_TIMEOUT_SECONDS = 300
 FREE_QUOTA_TEXT = "免费额度"
+QUOTA_EXHAUSTED_ERROR = "免费额度已用完"
+QUOTA_STOP_AFTER = 2   # 连续这么多个帖子额度用完时停止本次运行
+
+# unlock_paid_content 的返回值
+UNLOCK_SHOWN = "shown"        # 链接已显示（直接可见或解锁成功）
+UNLOCK_NOT_PAID = "not_paid"  # 不是付费内容，也没有免费额度按钮
+UNLOCK_QUOTA = "quota"        # 付费内容，但没有免费额度按钮（额度已用完）
+UNLOCK_FAILED = "failed"      # 点击了按钮但仍未显示链接
 
 
 class BrowserManager:
@@ -145,12 +153,21 @@ class ContentExtractor:
             return False
 
     @staticmethod
-    def has_baidu_link(driver: webdriver.Chrome) -> bool:
-        """当前页面是否已显示百度网盘链接"""
+    def first_post(driver: webdriver.Chrome, prop: str = "innerHTML") -> str:
+        """楼主帖子（第一个 [id^=postmessage_] / .t_f）的 innerHTML 或 innerText；
+        只看楼主帖子，避免取到回复、签名、侧栏里的链接"""
         try:
-            return "pan.baidu.com/s/" in driver.page_source
+            return driver.execute_script("""
+                var el = document.querySelector('[id^="postmessage_"]') || document.querySelector('.t_f');
+                return el ? (el[arguments[0]] || '') : '';
+            """, prop) or ""
         except Exception:
-            return False
+            return ""
+
+    @classmethod
+    def has_baidu_link(cls, driver: webdriver.Chrome) -> bool:
+        """楼主帖子里是否已显示百度网盘链接"""
+        return "pan.baidu.com/s/" in cls.first_post(driver)
 
     def find_free_quota_button(self, driver: webdriver.Chrome):
         """查找“使用1次免费额度查看付费内容”按钮（按文字定位，取最内层可见元素）"""
@@ -172,8 +189,8 @@ class ContentExtractor:
                     if (!best || best.contains(el)) best = el;
                 }
                 if (!best) return null;
-                // 若命中的是按钮内部的文字元素，向上取可点击的父元素
-                return best.closest('button, a, input') || best;
+                // 若命中的是按钮内部的文字元素，向上取可点击的父元素；没有则不是按钮（例如额度说明文字）
+                return best.closest('button, a, input, [onclick]');
             """, FREE_QUOTA_TEXT)
         except Exception:
             return None
@@ -209,21 +226,25 @@ class ContentExtractor:
         except Exception:
             pass
 
-    def unlock_paid_content(self, driver: webdriver.Chrome, timeout: int = 15) -> bool:
+    def unlock_paid_content(self, driver: webdriver.Chrome, timeout: int = 15) -> str:
         """
         若页面需要点击“使用1次免费额度查看付费内容”才能显示链接，则点击并等待内容出现。
-        返回 True 表示页面上已显示百度链接。
+        返回 UNLOCK_SHOWN / UNLOCK_NOT_PAID / UNLOCK_QUOTA / UNLOCK_FAILED。
         """
         # 第一种情况：链接已直接显示，不消耗免费额度
         if self.has_baidu_link(driver):
-            return True
+            return UNLOCK_SHOWN
 
         button = self.find_free_quota_button(driver)
         if button is None:
-            source = driver.page_source
+            try:
+                source = driver.page_source
+            except Exception:
+                source = ""
             if "购买主题" in source or "才能浏览" in source:
-                print("  ⚠️ 付费内容，但未找到免费额度按钮（可能额度已用完）")
-            return False
+                print("  ⚠️ 付费内容，但未找到免费额度按钮（免费额度已用完）")
+                return UNLOCK_QUOTA
+            return UNLOCK_NOT_PAID
 
         # 第二种情况：点击免费额度按钮
         print("  ℹ️ 检测到付费内容，使用1次免费额度查看...")
@@ -235,7 +256,7 @@ class ContentExtractor:
                 driver.execute_script("arguments[0].click();", button)
         except Exception as e:
             print(f"  ✗ 点击免费额度按钮失败: {e}")
-            return False
+            return UNLOCK_FAILED
 
         deadline = time.time() + timeout
         while time.time() < deadline:
@@ -244,7 +265,7 @@ class ContentExtractor:
             if self.has_baidu_link(driver):
                 self.wait_for_page_load(driver)
                 print("  ✓ 已解锁付费内容")
-                return True
+                return UNLOCK_SHOWN
 
         # 部分情况下需要刷新页面才会显示
         try:
@@ -254,10 +275,10 @@ class ContentExtractor:
             pass
         if self.has_baidu_link(driver):
             print("  ✓ 已解锁付费内容（刷新后）")
-            return True
+            return UNLOCK_SHOWN
 
         print("  ✗ 点击免费额度按钮后仍未显示链接")
-        return False
+        return UNLOCK_FAILED
 
     def wait_for_page_load(self, driver: webdriver.Chrome, timeout: int = 10) -> bool:
         """等待页面加载完成"""
@@ -276,63 +297,25 @@ class ContentExtractor:
             return False
 
     def extract_title(self, driver: webdriver.Chrome) -> Optional[str]:
-        """提取页面标题"""
-        try:
-            # 尝试多种选择器来获取标题
-            title_selectors = [
-                ("css", "h1.thread-title"),  # Discuz常见标题类
-                ("css", "h1"),
-                ("css", ".thread-title"),
-                ("css", "#thread_subject"),
-                ("css", "td[class*='thread']"),
-                ("css", ".subject"),
-                ("xpath", "//h1"),
-                ("title", None),  # 使用driver.title
-            ]
-
-            for selector_type, selector in title_selectors:
-                try:
-                    if selector_type == "title":
-                        title = driver.title.strip()
-                        # 移除网站名称后缀
-                        if " - " in title:
-                            title = title.split(" - ")[0]
-                    elif selector_type == "xpath":
-                        title_element = WebDriverWait(driver, 3).until(
-                            EC.presence_of_element_located((By.XPATH, selector))
-                        )
-                        title = title_element.text.strip()
-                    else:
-                        title_element = WebDriverWait(driver, 3).until(
-                            EC.presence_of_element_located((By.CSS_SELECTOR, selector))
-                        )
-                        title = title_element.text.strip()
-                    
-                    if title:
-                        # 处理标题：去除前面的数字点和后面的【时长】
-                        processed_title = self.process_title(title)
-                        if processed_title:
-                            return processed_title
-                except (TimeoutException, NoSuchElementException):
-                    continue
-
-            # 如果都失败，尝试从页面源码中提取
+        """提取页面标题：Discuz 的 #thread_subject，其次 h1，最后用页面标题（都不等待）"""
+        candidates = []
+        for selector in ("#thread_subject", "h1"):
             try:
-                page_source = driver.page_source
-                # 查找h1标签中的标题
-                import re as re_module
-                h1_match = re_module.search(r'<h1[^>]*>([^<]+)</h1>', page_source)
-                if h1_match:
-                    title = h1_match.group(1).strip()
-                    processed_title = self.process_title(title)
-                    if processed_title:
-                        return processed_title
+                candidates += [el.text for el in driver.find_elements(By.CSS_SELECTOR, selector)[:1]]
             except Exception:
                 pass
-
-            return None
+        try:
+            # 移除网站名称后缀
+            candidates.append(driver.title.split(" - ")[0])
         except Exception:
-            return None
+            pass
+
+        for title in candidates:
+            # 处理标题：去除前面的数字点和后面的【时长】
+            processed_title = self.process_title((title or "").strip())
+            if processed_title:
+                return processed_title
+        return None
 
     def process_title(self, title: str) -> str:
         """处理标题：去除前面的数字点和后面的【时长】"""
@@ -342,72 +325,21 @@ class ContentExtractor:
         # 去除前面的数字点（例如：24979.）
         title = re.sub(r'^\d+\.', '', title).strip()
         
-        # 去除后面的【时长】格式（例如：【66分钟】、【1:05:02】等）
-        # 匹配【数字分钟】格式（包括中文数字）
-        title = re.sub(r'【\d+\s*分钟】', '', title)
+        # 去除后面的【时长】格式（例如：【66分钟】、【45.5 分钟】、【1:05:02】等）
+        # 只删时长，不删【上部分】【第二部分】【分分S】这类含“分”的分集/作者标记
+        title = re.sub(r'【\s*\d+(?:\.\d+)?\s*分钟\s*】', '', title)
         # 匹配【时:分:秒】格式
         title = re.sub(r'【\d+:\d+:\d+】', '', title)
         # 匹配【时:分】格式
         title = re.sub(r'【\d+:\d+】', '', title)
         # 匹配其他可能的【时长】格式
         title = re.sub(r'【[^】]*时长[^】]*】', '', title)
-        title = re.sub(r'【[^】]*分[^】]*】', '', title)
         
         return title.strip()
 
     def extract_page_text(self, driver: webdriver.Chrome) -> str:
-        """提取页面文本内容"""
-        try:
-            # 尝试获取主内容区域（包括隐藏的内容）
-            content_selectors = [
-                ".t_f",  # Discuz常见内容类
-                "#postlist",
-                ".postmessage",
-                ".postcontent",
-                "div[class*='post']",
-                "div[class*='content']",
-                "div[class*='message']",
-                "td.t_f",  # 更具体的Discuz选择器
-                "body"
-            ]
-
-            for selector in content_selectors:
-                try:
-                    content_element = WebDriverWait(driver, 3).until(
-                        EC.presence_of_element_located((By.CSS_SELECTOR, selector))
-                    )
-                    text = content_element.text
-                    if text and len(text) > 50:  # 确保有足够内容
-                        return text
-                except (TimeoutException, NoSuchElementException):
-                    continue
-
-            # 如果都没找到，尝试获取所有可见和隐藏的文本
-            try:
-                # 尝试通过JavaScript获取所有文本内容（包括隐藏元素）
-                page_text = driver.execute_script("""
-                    var elements = document.querySelectorAll('.t_f, #postlist, .postmessage, div[class*="post"], div[class*="content"]');
-                    var texts = [];
-                    for (var i = 0; i < elements.length; i++) {
-                        var text = elements[i].innerText || elements[i].textContent || '';
-                        if (text.trim().length > 50) {
-                            texts.push(text.trim());
-                        }
-                    }
-                    return texts.join('\\n');
-                """)
-                if page_text and len(page_text) > 50:
-                    return page_text
-            except Exception:
-                pass
-
-            # 最后尝试获取整个body文本
-            body = driver.find_element(By.TAG_NAME, "body")
-            return body.text
-
-        except Exception as e:
-            print(f"提取页面文本时出错: {e}")
-            return ""
+        """提取楼主帖子的文本（不取回复和侧栏，避免拿到别人的分享链接）"""
+        return self.first_post(driver, "innerText")
 
     def extract_baidu_link(self, text: str) -> Optional[str]:
         """从文本中提取百度网盘链接（不含参数）"""
@@ -441,7 +373,8 @@ class ContentExtractor:
             "extract_code": None,
             "password": None,
             "success": False,
-            "need_login": False
+            "need_login": False,
+            "unlock": None,
         }
 
         try:
@@ -462,7 +395,7 @@ class ContentExtractor:
                 return result
 
             # 付费内容：需要点击“使用1次免费额度查看付费内容”才显示链接
-            self.unlock_paid_content(driver)
+            result["unlock"] = self.unlock_paid_content(driver)
 
             # 提取标题
             title = self.extract_title(driver)
@@ -473,15 +406,8 @@ class ContentExtractor:
             # 提取页面文本
             page_text = self.extract_page_text(driver)
             
-            if not page_text or len(page_text) < 50:
-                print("  ⚠️ 无法获取页面内容")
-                # 尝试保存页面源码用于调试
-                try:
-                    page_source = driver.page_source
-                    if "pan.baidu.com" in page_source.lower():
-                        print("  ℹ️ 页面源码中包含百度网盘相关文本，可能是CSS隐藏")
-                except:
-                    pass
+            if not page_text:
+                print("  ⚠️ 无法获取楼主帖子内容")
                 return result
 
             # 从文本中提取信息
@@ -509,9 +435,9 @@ class ContentExtractor:
             if result["baidu_link"] and result["extract_code"]:
                 result["success"] = True
             else:
-                # 如果失败，尝试从页面源码中查找
+                # 如果失败，尝试从楼主帖子的源码中查找（可能被 CSS 隐藏或只在 href 里）
                 try:
-                    page_source = driver.page_source
+                    page_source = self.first_post(driver)
                     if result["baidu_link"] is None:
                         source_link = self.extract_baidu_link(page_source)
                         if source_link:
@@ -611,29 +537,35 @@ class BatchProcessor:
             # 失败时不用空值覆盖之前已提取到的字段
             record = self.store.get(tid) or {}
             fields = {k: v for k, v in fields.items() if v or not record.get(k)}
-            self.store.upsert(tid, **fields, extract_status="failed",
-                              extract_error=("缺少" + "、".join(missing)) if missing else "提取出错")
+            if result.get("unlock") == UNLOCK_QUOTA:
+                error = QUOTA_EXHAUSTED_ERROR
+            else:
+                error = ("缺少" + "、".join(missing)) if missing else "提取出错"
+            self.store.upsert(tid, **fields, extract_status="failed", extract_error=error)
         self.store.save()
 
-    def process_all_links(self) -> None:
-        """处理所有链接"""
+    def process_all_links(self) -> int:
+        """处理所有链接。返回退出码：0 正常，1 浏览器无法启动/未登录，2 有帖子提取失败"""
         added = self.register_links_file()
         if added:
             print(f"从 links.txt 新登记 {added} 个帖子")
 
         # 待处理 = threads.json 中已登记但还没成功提取的帖子（失败的会自动重试）
-        pending = [(r["tid"], r["url"]) for r in self.store.pending_extraction()]
+        # 用 status.py --skip 标记跳过的帖子不再提取
+        pending = [(r["tid"], r["url"]) for r in self.store.pending_extraction() if not r.get("skipped")]
         if not pending:
             print(f"没有待提取的帖子（已提取 {len(self.store.extracted())} 个）")
-            return
+            return 0
         print(f"共 {len(pending)} 个帖子待提取（已提取 {len(self.store.extracted())} 个）")
 
         success_count = 0
         failed_count = 0
+        quota_streak = 0
+        aborted = False
         with self.browser_manager as browser:
             if not browser.start_browser():
                 print("启动浏览器失败")
-                return
+                return 1
 
             for i, (tid, url) in enumerate(pending, 1):
                 print(f"\n[{i}/{len(pending)}] 处理: {url}")
@@ -644,10 +576,12 @@ class BatchProcessor:
                 if result["need_login"]:
                     if not self.wait_for_manual_login():
                         print("✗ 未登录，终止处理。请登录后重新运行脚本")
+                        aborted = True
                         break
                     result = self.extractor.extract_all_content(browser.driver, url)
                     if result["need_login"]:
                         print("✗ 仍然检测到未登录，终止处理")
+                        aborted = True
                         break
 
                 self.record_result(tid, result)
@@ -656,32 +590,43 @@ class BatchProcessor:
                     print(f"✓ 成功提取: {result.get('title', 'N/A')}")
                 else:
                     failed_count += 1
-                    print(f"✗ 提取失败: 缺少必要信息")
+                    print("✗ 提取失败: " + (QUOTA_EXHAUSTED_ERROR if result.get("unlock") == UNLOCK_QUOTA else "缺少必要信息"))
+
+                quota_streak = quota_streak + 1 if result.get("unlock") == UNLOCK_QUOTA else 0
+                if quota_streak >= QUOTA_STOP_AFTER:
+                    print(f"\n✗ 连续 {quota_streak} 个帖子免费额度已用完，停止本次提取，"
+                          f"剩余 {len(pending) - i} 个帖子请等额度恢复后再运行")
+                    break
 
                 if i < len(pending):
                     time.sleep(1)
 
         print(f"\n{'='*50}")
-        print(f"处理完成")
+        print("处理完成")
         print(f"{'='*50}")
         print(f"成功: {success_count} 条")
         print(f"失败: {failed_count} 条（下次运行会自动重试）")
         print(f"数据文件: {self.store.path}")
         print(f"阅读用导出: {EXPORT_FILE}")
         print(f"{'='*50}")
+        if aborted:
+            return 1
+        return 2 if failed_count else 0
 
 
 def main():
     """主函数"""
     try:
-        BatchProcessor().process_all_links()
+        code = BatchProcessor().process_all_links()
     except KeyboardInterrupt:
         print("\n用户中断操作")
+        sys.exit(1)
     except Exception as e:
         print(f"程序运行失败: {e}")
         import traceback
         traceback.print_exc()
         sys.exit(1)
+    sys.exit(code)
 
 
 if __name__ == '__main__':

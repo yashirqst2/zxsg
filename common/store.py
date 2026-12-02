@@ -11,8 +11,10 @@
   save_status ("ok"/"failed"), save_error
   unzip_status ("ok"/"failed"), unzip_error                 ← 04
   rename_status ("ok"/"failed"), renamed_to, rename_error   ← 05
+  skipped (bool)                                            ← status.py --skip：放弃处理，各步骤都忽略
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -55,6 +57,27 @@ def clean_filename(filename: str) -> str:
     return cleaned.strip().rstrip('.')
 
 
+def is_junk_file(name: str, patterns) -> bool:
+    """是否为压缩包附带的广告文件（按 config 中 extractor.junk_patterns 匹配，不区分大小写）"""
+    return any(fnmatch.fnmatch(name.lower(), p.lower()) for p in patterns)
+
+
+def _retry_on_permission_error(func, attempts: int = 20, delay: float = 0.1):
+    """Windows 上其它进程正打开 threads.json 时，读/替换会报 PermissionError，稍等重试"""
+    for attempt in range(attempts):
+        try:
+            return func()
+        except PermissionError:
+            if attempt == attempts - 1:
+                raise
+            time.sleep(delay)
+
+
+def is_skipped(record: dict) -> bool:
+    """是否已用 status.py --skip 放弃处理"""
+    return bool(record.get("skipped"))
+
+
 def now() -> str:
     return datetime.now().isoformat(timespec="seconds")
 
@@ -70,7 +93,7 @@ class ThreadStore:
     def _read(self) -> Dict[str, dict]:
         if not self.path.exists():
             return {}
-        return json.loads(self.path.read_text(encoding="utf-8"))
+        return json.loads(_retry_on_permission_error(lambda: self.path.read_text(encoding="utf-8")))
 
     @contextmanager
     def _lock(self, timeout: float = 30):
@@ -109,7 +132,8 @@ class ThreadStore:
                 latest.setdefault(key, {"tid": key}).update(fields)
             tmp = self.path.with_suffix(".tmp")
             tmp.write_text(json.dumps(latest, ensure_ascii=False, indent=2), encoding="utf-8")
-            os.replace(tmp, self.path)  # 原子替换，中途中断也不会写坏文件
+            # 原子替换，中途中断也不会写坏文件；其它进程正在读时会短暂失败，重试
+            _retry_on_permission_error(lambda: os.replace(tmp, self.path))
         self.records = latest
         self._changes.clear()
         self._added.clear()

@@ -2,20 +2,24 @@
 查看每个帖子进行到哪一步：哪些在等待处理、哪些失败了（附原因）。
 
 使用方法:
-python status.py          # 汇总 + 列出未完成的帖子
-python status.py --all    # 同时列出已全部完成的帖子
+python status.py                  # 汇总 + 列出未完成的帖子
+python status.py --all            # 同时列出已全部完成、已跳过的帖子
+python status.py --skip 1,2       # 放弃处理这些帖子（各步骤都忽略，不再提醒）
+python status.py --unskip 1       # 取消跳过
 """
 
-import sys
+import argparse
+from datetime import datetime, timedelta
 from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from common import config
 from common.config import LINKS_FILE
-from common.store import ThreadStore, archive_base_name, clean_filename, thread_id
+from common.store import ThreadStore, archive_base_name, clean_filename, is_skipped, thread_id
 
 NOT_FOUND_WARN_AFTER = 2   # 05 连续这么多次找不到视频时，给出诊断
+DOWNLOAD_REMIND_HOURS = 12  # 转存后超过这么久还没下载，就提醒（可能忘了下载）
 
 # (步骤号, 名称, 状态字段, 错误字段)
 STEPS = [
@@ -33,8 +37,8 @@ STEP_HINTS = {
 
 
 def current_step(record: dict) -> Optional[Tuple[int, str, Optional[str]]]:
-    """返回 (卡在第几步, 状态, 错误原因)；全部完成返回 None。"""
-    if record.get("rename_status") == "ok":
+    """返回 (卡在第几步, 状态, 错误原因)；全部完成或已跳过返回 None。"""
+    if record.get("rename_status") == "ok" or is_skipped(record):
         return None
     for number, _, status_field, error_field in STEPS:
         status = record.get(status_field)
@@ -73,6 +77,44 @@ def file_name_conflicts(records) -> Dict[str, List[dict]]:
     return conflicts
 
 
+def downloaded_names(download_dir: Path) -> set:
+    """下载目录里已有的压缩包（基础名，小写）"""
+    if not download_dir.exists():
+        return set()
+    return {archive_base_name(p.name).lower() for p in download_dir.rglob("*") if p.is_file()}
+
+
+def forgotten_downloads(records, downloaded: set, now: datetime) -> List[dict]:
+    """已转存、还没解压、下载目录里也没有，并且转存已超过 DOWNLOAD_REMIND_HOURS 的帖子"""
+    limit = now - timedelta(hours=DOWNLOAD_REMIND_HOURS)
+    return [r for r in waiting_downloads(records)
+            if r["file_name"].lower() not in downloaded
+            and r.get("saved_at") and datetime.fromisoformat(r["saved_at"]) < limit]
+
+
+def waiting_downloads(records) -> List[dict]:
+    """已转存、还没解压、也没跳过的帖子（需要在百度网盘客户端下载的）"""
+    return [r for r in records
+            if r.get("save_status") == "ok" and r.get("unzip_status") != "ok" and r.get("file_name")
+            and not is_skipped(r)]
+
+
+def set_skipped(store: ThreadStore, tids: List[str], skipped: bool) -> List[str]:
+    """设置/取消 skipped 标记并保存，返回找不到的 tid"""
+    missing = [tid for tid in tids if store.get(tid) is None]
+    for tid in tids:
+        if tid not in missing:
+            store.upsert(tid, skipped=skipped)
+    if len(missing) < len(tids):
+        store.save()
+    return missing
+
+
+def parse_tids(values: List[str]) -> List[str]:
+    """支持 --skip 1,2 和 --skip 1 --skip 2"""
+    return [t.strip() for v in values for t in v.split(",") if t.strip()]
+
+
 def diagnose_not_found(record: dict, conflicts: Dict[str, List[dict]],
                        download_dir: Path, mp4_dir: Path) -> str:
     """05 一直找不到视频时，推测原因并给出处理办法"""
@@ -93,18 +135,41 @@ def diagnose_not_found(record: dict, conflicts: Dict[str, List[dict]],
 
 
 def main() -> None:
-    show_all = "--all" in sys.argv
+    parser = argparse.ArgumentParser(description="查看每个帖子进行到哪一步")
+    parser.add_argument("--all", action="store_true", help="同时列出已全部完成、已跳过的帖子")
+    parser.add_argument("--skip", action="append", default=[], metavar="TID[,TID]",
+                        help="放弃处理这些帖子：各步骤都忽略，不再提醒下载")
+    parser.add_argument("--unskip", action="append", default=[], metavar="TID[,TID]", help="取消跳过")
+    args = parser.parse_args()
+    show_all = args.all
     store = ThreadStore()
+
+    if args.skip or args.unskip:
+        for values, skipped, verb in ((args.skip, True, "跳过"), (args.unskip, False, "取消跳过")):
+            tids = parse_tids(values)
+            if not tids:
+                continue
+            missing = set(set_skipped(store, tids, skipped))
+            for tid in tids:
+                if tid in missing:
+                    print(f"  ⚠️ 找不到帖子 {tid}")
+                else:
+                    print(f"  ✔ 已{verb} [{tid}] {store.get(tid).get('title') or ''}")
+        return
     new_links = pending_links(store)
     conflicts = file_name_conflicts(store)
     download_dir = Path(config.get("paths.baidu_download"))
     mp4_dir = Path(config.get("paths.mp4_dir"))
+    downloaded = downloaded_names(download_dir)
+    forgotten = forgotten_downloads(store, downloaded, datetime.now())
 
     groups: Dict[int, List[Tuple[dict, str, Optional[str]]]] = {n: [] for n, *_ in STEPS}
-    done = []
+    done, skipped = [], []
     for record in store:
         step = current_step(record)
-        if step is None:
+        if is_skipped(record):
+            skipped.append(record)
+        elif step is None:
             done.append(record)
         else:
             number, status, error = step
@@ -120,7 +185,15 @@ def main() -> None:
         detail = f"（其中失败 {failed}）" if failed else ""
         print(f"  {number}. 等待{name}: {len(items)}{detail}")
     print(f"  ✅ 全部完成: {len(done)}")
+    if skipped:
+        print(f"  ⏭️ 已跳过: {len(skipped)}" + ("" if show_all else "（--all 查看）"))
     print(f"  合计帖子: {len(store.records)}")
+
+    if forgotten:
+        print(f"\n── ⚠️ 已转存超过 {DOWNLOAD_REMIND_HOURS} 小时还没下载 ({len(forgotten)})，可能忘了下载")
+        print("      在百度网盘客户端的 nztd 文件夹里搜索下面的文件名下载：")
+        for r in sorted(forgotten, key=lambda r: r["saved_at"]):
+            print(f"  📥 {r['file_name']}  {r.get('title')}  转存于 {r['saved_at'][:16].replace('T', ' ')}")
 
     if conflicts:
         print(f"\n── ⚠️ 数据异常：不同分享链接记录了同一个网盘文件名 ({len(conflicts)})")
@@ -143,6 +216,9 @@ def main() -> None:
             label = record.get("title") or record.get("url") or record["tid"]
             file_info = f" [{record['file_name']}]" if record.get("file_name") else ""
             icon = "❌" if status == "failed" else "⏳"
+            # 等待解压的，标出是否已经下载到下载目录
+            if number == 4 and record.get("file_name"):
+                file_info += " ✔已下载" if record["file_name"].lower() in downloaded else " ✘未下载"
             print(f"  {icon} {label}{file_info}")
             if status == "failed" and error:
                 print(f"      原因: {error}")
@@ -159,6 +235,12 @@ def main() -> None:
         for record in done:
             renamed = "、".join(record.get("renamed_to") or [])
             print(f"  ✅ {record.get('title')}" + (f" → {renamed}" if renamed else ""))
+
+    if show_all and skipped:
+        print(f"\n── 已跳过 ({len(skipped)}) → 取消: python status.py --unskip <帖子ID>")
+        for record in skipped:
+            file_info = f" [{record['file_name']}]" if record.get("file_name") else ""
+            print(f"  ⏭️ [{record['tid']}] {record.get('title') or record.get('url')}{file_info}")
 
 
 if __name__ == "__main__":

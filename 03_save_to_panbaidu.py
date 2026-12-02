@@ -1,44 +1,54 @@
 r"""
 把 02 提取到的百度分享链接转存到自己网盘的目标文件夹（默认 nztd）。
 
-- 数据来自 runtime/state/threads.json；已确认转存成功的链接不会重复处理，失败的下次自动重试。
+- 数据来自 runtime/state/threads.json；已确认转存成功的链接不会重复处理，失败的下次自动重试；
+  用 status.py --skip 标记为跳过的帖子不处理。
 - 转存结果以百度 /share/transfer 接口的返回为准，不再靠页面提示猜测：
   errno=0 为成功；"文件已转存"（目标文件夹已有同一文件）也视为成功，不会产生重复文件。
 
-Usage:
+- 退出码：0 全部完成；1 未登录或浏览器无法启动；2 运行完但仍有链接转存失败。
+
+Usage (PowerShell):
     python 03_save_to_panbaidu.py
-    HEADLESS=false python 03_save_to_panbaidu.py   # 显示浏览器窗口
+    $env:HEADLESS="false"; python 03_save_to_panbaidu.py   # 显示浏览器窗口（遇到百度安全验证时可手动拖动滑块）
 
 重新转存已转存过的帖子（比如网盘里的文件被误删了）：
     python 03_save_to_panbaidu.py --redo last                 # 最近一次运行转存的那一批
     python 03_save_to_panbaidu.py --redo 2026-10-09T18:00     # 这个时间之后转存的
     python 03_save_to_panbaidu.py --redo 123318,141112        # 指定帖子 ID
     python 03_save_to_panbaidu.py --redo all                  # 全部
-    加 --dry-run 只列出会处理哪些，不实际转存。
+    python 03_save_to_panbaidu.py --redo last --dry-run       # --dry-run：只列出会处理哪些，不实际转存
     网盘里还在的文件百度会返回"已转存"，不会产生重复文件。
+    重新转存得到的文件名和原来不同时，会清空该帖子的解压/重命名状态，让 04/05 重新处理。
 """
 
 import argparse
 import json
 import re
+import sys
 import time
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
 
 from selenium import webdriver
-from selenium.common.exceptions import WebDriverException
+from selenium.common.exceptions import TimeoutException, WebDriverException
 
 from common import config
 from common.browser import create_driver, env_headless, safe_get
+from common.config import REPORTS_DIR
 from common.store import ThreadStore, archive_base_name, now
 
 TARGET_FOLDER = config.get("save_to_panbaidu.target_folder", "nztd")
 PAGE_READY_TIMEOUT = 40      # 分享页出现"保存到网盘"按钮的最长等待
 PAGE_LOAD_TIMEOUT = 10       # 单次页面加载超时；超时后停止加载继续使用已加载部分（参考 wckbot）
 RELOAD_AFTER = 8             # 页面既没有保存按钮也没有提取码输入框超过这么久，就重新加载
+DEBUG_DIR = REPORTS_DIR / "debug"   # 失败时的截图和页面文字
+KEEP_DEBUG_FILES = 30
 EXTRACT_PENDING_LIMIT = 25   # "提取中..."超过这么久仍没完成才重新加载
 TRANSFER_TIMEOUT = 20        # 点击保存后等待转存接口返回的最长时间
+DEFAULT_SCRIPT_TIMEOUT = 10  # common/browser.py 设置的异步脚本超时，直接转存后恢复成它
+CAPTCHA_WAIT = 180           # 有界面模式下等待用户拖动"百度安全验证"滑块的最长时间
 THROTTLE_COOLDOWN = 20       # 百度提示操作频繁时的冷却时间
 BETWEEN_LINKS_DELAY = 1.5
 
@@ -49,8 +59,15 @@ SHARE_GONE_PHRASES = ("分享的文件已经被取消", "分享已失效", "链�
                       "啊哦，你来晚了", "此链接分享内容可能", "已过期", "提取码错误")
 THROTTLE_PHRASES = ("频繁", "稍后再试", "系统繁忙")
 EXTRACT_PENDING_PHRASE = "提取中"
+CAPTCHA_PHRASES = ("百度安全验证", "拖动左侧滑块")
+CAPTCHA_ERROR = "百度安全验证（滑块）"   # 可重试：下一轮往往就能通过，所以不算永久错误
+SHARE_GONE_ERROR = "分享已失效"
+TRANSFER_UNKNOWN_ERROR = "转存请求超时，结果未知"
 # 这些错误重试也没用，不进入重试轮
-PERMANENT_ERRORS = ("分享已失效", "未登录")
+PERMANENT_ERRORS = (SHARE_GONE_ERROR, "未登录")
+# 重新转存得到不同的文件时，下游（04 解压、05 重命名）的状态要清空重做
+DOWNSTREAM_FIELDS = ("unzip_status", "unzip_error", "unzipped_at", "rename_status", "rename_error",
+                     "renamed_to", "renamed_at", "not_found_count")
 
 # 参考 wckbot：统计/登录脚本在无头模式下会卡住渲染进程，图片字体也没必要加载
 BLOCK_URLS = ["*hm.baidu.com/*", "*tongji.baidu.com/*", "*passport.baidu.com/passApi/js/*",
@@ -150,12 +167,13 @@ class BaiduPanSaver:
     def __init__(self, target_folder: str = TARGET_FOLDER):
         self.target_folder = target_folder
         self.driver: Optional[webdriver.Chrome] = None
+        self.headless = env_headless(True)
 
     def start(self) -> None:
         # 刚关闭浏览器马上重开，偶尔会报 "chrome not reachable"，稍等再试
         for attempt in range(3):
             try:
-                self.driver = create_driver(headless=env_headless(True), load_images=False, block_urls=BLOCK_URLS)
+                self.driver = create_driver(headless=self.headless, load_images=False, block_urls=BLOCK_URLS)
                 break
             except WebDriverException:
                 if attempt == 2:
@@ -218,6 +236,7 @@ class BaiduPanSaver:
         last_submit = 0.0
         last_load = time.time()
         pending_since: Optional[float] = None
+        captcha_prompted = False
         while time.time() < deadline:
             if not self.on_target_share(url):
                 # 还停在别的页面（通常是上一个分享），重新打开目标链接
@@ -230,7 +249,18 @@ class BaiduPanSaver:
             body = state.get("body", "")
             gone = next((p for p in SHARE_GONE_PHRASES if p in body), None)
             if gone:
-                return False, f"分享已失效：{gone}"
+                return False, f"{SHARE_GONE_ERROR}：{gone}"
+            if any(p in body for p in CAPTCHA_PHRASES):
+                # 百度风控弹出滑块验证：此时不能再提交提取码，也不要刷新
+                if self.headless:
+                    return False, f"{CAPTCHA_ERROR}：无头模式下无法通过"
+                if not captcha_prompted:
+                    captcha_prompted = True
+                    deadline = max(deadline, time.time() + CAPTCHA_WAIT)
+                    print(f"  ⚠️ 出现百度安全验证，请在浏览器窗口中拖动滑块（最多等待 {CAPTCHA_WAIT} 秒）")
+                last_load = last_submit = time.time()
+                time.sleep(1)
+                continue
             if state.get("save"):
                 return True, ""
             if "passport.baidu.com" in self.driver.current_url:
@@ -257,9 +287,35 @@ class BaiduPanSaver:
             time.sleep(0.5)
         if not self.on_target_share(url):
             return False, "浏览器没能打开目标分享页（一直停在其它页面）"
-        if not self.page_state().get("body"):
+        body = self.page_state().get("body")
+        if not body:
             return False, "分享页内容未加载（页面卡住）"
+        if any(p in body for p in CAPTCHA_PHRASES):
+            return False, f"{CAPTCHA_ERROR}：{CAPTCHA_WAIT} 秒内未完成验证"
         return False, f"{PAGE_READY_TIMEOUT}秒内未出现“保存到网盘”按钮"
+
+    def dump_failure(self, record: dict) -> str:
+        """
+        失败时保存截图和页面文字到 runtime/reports/debug/，方便事后查看百度当时显示了什么
+        （例如操作频繁、需要验证等）。返回附加到失败原因里的说明。
+        """
+        try:
+            DEBUG_DIR.mkdir(parents=True, exist_ok=True)
+            stem = DEBUG_DIR / f"{record['tid']}_{time.strftime('%Y%m%d_%H%M%S')}"
+            body = self.driver.execute_script("return document.body ? document.body.innerText : ''") or ""
+            stem.with_suffix(".txt").write_text(
+                f"URL: {self.driver.current_url}\nTITLE: {self.driver.title}\n\n{body}", encoding="utf-8")
+            png = stem.with_suffix(".png")
+            self.driver.save_screenshot(str(png))
+            # 只保留最近的若干份：按修改时间排序（文件名以帖子 ID 开头，按名字排会删错），不删刚写的这份
+            olds = sorted((p for p in DEBUG_DIR.glob("*.png") if p != png), key=lambda p: p.stat().st_mtime)
+            for old in olds[:max(len(olds) - (KEEP_DEBUG_FILES - 1), 0)]:
+                old.unlink(missing_ok=True)
+                old.with_suffix(".txt").unlink(missing_ok=True)
+            first_line = next((line.strip() for line in body.splitlines() if line.strip()), "（空白页）")
+            return f"；页面显示：{first_line[:40]}（截图见 {stem.name}.png）"
+        except Exception:
+            return ""
 
     def get_file_name(self) -> Optional[str]:
         """分享页标题形如 "TJSP-102196.7z_免费高速下载|百度网盘-分享无限制" """
@@ -302,10 +358,20 @@ class BaiduPanSaver:
     def direct_transfer(self) -> Optional[Tuple[bool, str, Optional[str]]]:
         """直接调用转存接口。页面缺少参数时返回 None（改用点击按钮）。"""
         try:
+            # 默认 10 秒的脚本超时可能比转存接口还短；超时后请求可能已经在服务器上完成，
+            # 再点按钮会第二次转存，所以超时只报"结果未知"，留给下一轮重试（已转存的会返回"已转存"）
+            self.driver.set_script_timeout(TRANSFER_TIMEOUT + 5)
             result = self.driver.execute_async_script(DIRECT_TRANSFER_JS, "/" + self.target_folder.strip("/"))
+        except TimeoutException:
+            return False, TRANSFER_UNKNOWN_ERROR, None
         except WebDriverException as e:
             print(f"  ⚠️ 直接转存出错，改用点击按钮: {e.msg or e}")
             return None
+        finally:
+            try:
+                self.driver.set_script_timeout(DEFAULT_SCRIPT_TIMEOUT)
+            except WebDriverException:
+                pass
         if not result or not result.get("attempted"):
             print(f"  ⚠️ 无法直接转存（{(result or {}).get('reason', '未知原因')}），改用点击按钮")
             return None
@@ -363,14 +429,15 @@ class BaiduPanSaver:
         for attempt in range(2):
             if safe_get(self.driver, url):
                 ready, error = self.wait_for_share_page(record["extract_code"], url)
-                if ready or error.startswith(PERMANENT_ERRORS):
+                # 滑块验证重启浏览器也没用，留给下一轮重试
+                if ready or error.startswith(PERMANENT_ERRORS + (CAPTCHA_ERROR,)):
                     break
             if attempt == 0:
                 print(f"  ⚠️ {error}，重启浏览器重试一次...")
                 # 渲染进程卡死后 driver 可能不可用，重启浏览器再试
                 self.restart()
         if not ready:
-            return False, error, None
+            return False, error + self.dump_failure(record), None
 
         file_name = self.get_file_name()
         message = ""
@@ -397,6 +464,7 @@ class BaiduPanSaver:
 def process(saver: BaiduPanSaver, store: ThreadStore, record: dict, label: str) -> Tuple[bool, str]:
     """转存一条并记录结果"""
     print(f"\n{label} {record.get('title') or '无标题'}")
+    prev_name = record.get("file_name")
     try:
         ok, message, file_name = saver.save_entry(record)
     except WebDriverException as e:
@@ -414,6 +482,11 @@ def process(saver: BaiduPanSaver, store: ThreadStore, record: dict, label: str) 
         fields["file_name"] = file_name
     if ok:
         fields["saved_at"] = now()
+    if file_name and prev_name and file_name.lower() != prev_name.lower():
+        # --redo 记录的文件名变了（失败时也会写入页面上的新文件名）：原来的解压/重命名结果属于旧文件，清空让 04/05 重做
+        fields.update(dict.fromkeys(DOWNSTREAM_FIELDS))
+        print(f"  ⚠️ 文件名由 {prev_name} 变为 {file_name}，已清空解压/重命名状态；"
+              f"之前按本帖标题重命名的视频可能属于另一个帖子")
     store.upsert(record["tid"], **fields)
     store.save()
 
@@ -430,7 +503,7 @@ def select_redo(records: List[dict], spec: str) -> List[dict]:
     按 --redo 参数选出要重新转存的帖子（只在已转存成功的帖子里选）：
     all / last / 时间（2026-10-09T18:00 或 "2026-10-09 18:00"，选此后转存的）/ 逗号分隔的帖子 ID
     """
-    saved = [r for r in records if r.get("save_status") == "ok"]
+    saved = [r for r in records if r.get("save_status") == "ok" and not r.get("skipped")]
     spec = spec.strip()
     if spec == "all":
         return saved
@@ -450,6 +523,52 @@ def select_redo(records: List[dict], spec: str) -> List[dict]:
     return [r for r in saved if r["tid"] in tids]
 
 
+def save_all(saver: BaiduPanSaver, store: ThreadStore, pending: List[dict]
+             ) -> Tuple[int, List[Tuple[dict, str]], List[Tuple[dict, str]]]:
+    """逐条转存，失败的分几轮重试。返回 (成功数, 永久失败, 重试后仍失败)"""
+    success = 0
+    permanent: List[Tuple[dict, str]] = []
+    failed: List[Tuple[dict, str]] = []
+    batch = pending
+    for round_no in range(RETRY_ROUNDS + 1):
+        if round_no:
+            delay = RETRY_ROUND_DELAY * 2 ** (round_no - 1)
+            print(f"\n🔁 第 {round_no} 轮重试：{len(batch)} 条，{delay} 秒后开始")
+            time.sleep(delay)
+            saver.restart()  # 换一个干净的浏览器会话
+        failed = []
+        for i, record in enumerate(batch, 1):
+            ok, message = process(saver, store, record, f"[{i}/{len(batch)}]")
+            if ok:
+                success += 1
+            else:
+                failed.append((record, message))
+            if i < len(batch):
+                time.sleep(BETWEEN_LINKS_DELAY)
+        # 分享失效、未登录这类错误重试也没用，单独记下来，最后一起汇报
+        permanent += [(r, m) for r, m in failed if m.startswith(PERMANENT_ERRORS)]
+        failed = [(r, m) for r, m in failed if not m.startswith(PERMANENT_ERRORS)]
+        batch = [r for r, _ in failed]
+        if not batch:
+            break
+    return success, permanent, failed
+
+
+def print_summary(success: int, permanent: List[Tuple[dict, str]], failed: List[Tuple[dict, str]],
+                  headless: bool) -> None:
+    print("\n========== 完成 ==========")
+    print(f"成功: {success}")
+    print(f"失败: {len(permanent) + len(failed)}")
+    for record, message in permanent + failed:
+        note = "（需要换新的分享链接）" if message.startswith(SHARE_GONE_ERROR) else ""
+        print(f"  - {record.get('title') or record['baidu_link']}: {message}{note}")
+    if headless and any(m.startswith(CAPTCHA_ERROR) for _, m in failed):
+        print('\n💡 百度要求滑块验证：用 $env:HEADLESS="false"; python 03_save_to_panbaidu.py 打开浏览器窗口，'
+              '出现验证时手动拖动滑块')
+    if permanent or failed:
+        print("\n💡 再次运行本脚本会自动重试失败的链接；运行 status.py 可查看所有未完成的帖子")
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="转存百度分享链接到网盘")
     parser.add_argument("--redo", metavar="范围",
@@ -461,10 +580,11 @@ def main() -> None:
         print("ℹ️ --retry 已不再需要：每次运行都会自动处理所有未成功的链接")
 
     store = ThreadStore()
-    pending = [r for r in store.extracted() if r.get("save_status") != "ok"]
-    done = len(store.extracted()) - len(pending)
+    records = [r for r in store.extracted() if not r.get("skipped")]   # status.py --skip 跳过的不处理
+    pending = [r for r in records if r.get("save_status") != "ok"]
+    done = len(records) - len(pending)
     if args.redo:
-        redo = select_redo(store.extracted(), args.redo)
+        redo = select_redo(records, args.redo)
         if not redo:
             print(f"--redo {args.redo} 没有匹配到已转存的帖子")
             return
@@ -480,44 +600,23 @@ def main() -> None:
         return
 
     saver = BaiduPanSaver()
-    saver.start()
-    success = 0
-    failed: List[Tuple[dict, str]] = []
+    try:
+        saver.start()
+    except WebDriverException as e:
+        saver.close()
+        print(f"❌ 无法启动浏览器: {e.msg or e}")
+        sys.exit(1)
     try:
         if not saver.is_logged_in():
             print("❌ 未登录百度网盘，请先运行 check_baidu_login.py 登录")
-            return
-
-        batch = pending
-        for round_no in range(RETRY_ROUNDS + 1):
-            if round_no:
-                delay = RETRY_ROUND_DELAY * 2 ** (round_no - 1)
-                print(f"\n🔁 第 {round_no} 轮重试：{len(batch)} 条，{delay} 秒后开始")
-                time.sleep(delay)
-                saver.restart()  # 换一个干净的浏览器会话
-            failed = []
-            for i, record in enumerate(batch, 1):
-                ok, message = process(saver, store, record, f"[{i}/{len(batch)}]")
-                if ok:
-                    success += 1
-                else:
-                    failed.append((record, message))
-                if i < len(batch):
-                    time.sleep(BETWEEN_LINKS_DELAY)
-            # 分享失效、未登录这类错误重试也没用
-            batch = [r for r, message in failed if not message.startswith(PERMANENT_ERRORS)]
-            if not batch:
-                break
+            sys.exit(1)   # finally 里会先关闭浏览器
+        success, permanent, failed = save_all(saver, store, pending)
     finally:
         saver.close()
 
-    print("\n========== 完成 ==========")
-    print(f"成功: {success}")
-    print(f"失败: {len(failed)}")
-    for record, message in failed:
-        print(f"  - {record.get('title') or record['baidu_link']}: {message}")
-    if failed:
-        print("\n💡 再次运行本脚本会自动重试失败的链接；运行 status.py 可查看所有未完成的帖子")
+    print_summary(success, permanent, failed, saver.headless)
+    if permanent or failed:
+        sys.exit(2)
 
 
 if __name__ == "__main__":

@@ -5,6 +5,7 @@
   },
   "browser": {
     "chromedriver_path": "chromedriver.exe",
+    "debug_port": 9333,
     "page_load_timeout": 25
   },
   "save_to_panbaidu": {
@@ -16,7 +17,8 @@
     "fallback_passwords": [
       "www.zuxiashiguang.com"
     ],
-    "delete_after_extract": false
+    "delete_after_extract": false,
+    "junk_patterns": ["ZXSG.jpg", "*.url", "资源来自于*"]
   },
   "rename": {
     "video_extensions": [".mp4", ".mkv", ".avi", ".mov", ".wmv", ".ts", ".flv", ".m4v"]

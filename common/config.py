@@ -2,6 +2,7 @@
 
 import copy
 import json
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -22,6 +23,7 @@ DEFAULTS: dict = {
     },
     "browser": {
         "chromedriver_path": "chromedriver.exe",
+        "debug_port": 9333,   # 01 读取标签页用的调试浏览器端口
         "page_load_timeout": 25,
     },
     "save_to_panbaidu": {
@@ -32,6 +34,8 @@ DEFAULTS: dict = {
         "file_extensions": [".7z", ".zip", ".rar"],
         "fallback_passwords": ["www.zuxiashiguang.com"],
         "delete_after_extract": False,
+        # 压缩包里附带的广告文件：04 解压时跳过，05 清理子文件夹时删除
+        "junk_patterns": ["ZXSG.jpg", "*.url", "资源来自于*"],
     },
     "rename": {
         "video_extensions": [".mp4", ".mkv", ".avi", ".mov", ".wmv", ".ts", ".flv", ".m4v"],
@@ -51,10 +55,16 @@ def _merge(base: dict, override: dict) -> dict:
 def load_config() -> dict:
     config = copy.deepcopy(DEFAULTS)
     if CONFIG_FILE.exists():
+        # utf-8-sig：兼容 PowerShell 5.1 / 部分编辑器保存时带的 BOM
         try:
-            _merge(config, json.loads(CONFIG_FILE.read_text(encoding="utf-8")))
-        except Exception as e:
-            print(f"⚠️ 读取 {CONFIG_FILE} 失败，使用默认配置: {e}")
+            data = json.loads(CONFIG_FILE.read_text(encoding="utf-8-sig"))
+            if not isinstance(data, dict):
+                raise ValueError("顶层必须是 JSON 对象 {...}")
+            _merge(config, data)
+        except (OSError, ValueError) as e:
+            # 不能悄悄改用默认配置，否则修改过的设置不生效却没人发现
+            print(f"❌ 读取 {CONFIG_FILE} 失败，请修正后重试: {e}")
+            sys.exit(1)
     return config
 
 

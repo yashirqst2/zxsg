@@ -2,11 +2,13 @@
 Check whether you are logged into https://www.zuxiashiguang.com/.
 - Reuses the shared chrome_profile to keep login state.
 - If not logged in, waits for manual login and exits when detected.
+- Exit code 1 when the browser cannot start, the page does not load, or login times out.
 
 Usage:
 python check_zxsg_login.py
 """
 
+import sys
 import time
 
 from selenium import webdriver
@@ -19,6 +21,8 @@ from common.browser import create_driver, env_headless, safe_get
 
 LOGIN_URL = "https://www.zuxiashiguang.com/"
 TIMEOUT_SECONDS = 180
+# interactive 状态下视为就绪的元素：#um 仅登录后出现；#lsform / 登录表单为未登录时的标记
+READY_SELECTOR = '#postlist, #messagetext, #um, #lsform, form[name="login"], [id^="loginform_"]'
 
 
 def start_browser() -> webdriver.Chrome:
@@ -27,13 +31,28 @@ def start_browser() -> webdriver.Chrome:
 
 
 def wait_for_ready(driver: webdriver.Chrome, timeout: int = 10) -> bool:
+    # 广告/统计脚本可能让 readyState 长时间停在 interactive：页头用户菜单（已登录）或登录表单（未登录）已出现即可
     try:
         WebDriverWait(driver, timeout).until(
-            lambda d: d.execute_script("return document.readyState") == "complete"
+            lambda d: d.execute_script(
+                "return document.readyState === 'complete' || "
+                f"(document.readyState === 'interactive' && !!document.querySelector('{READY_SELECTOR}'))"
+            )
         )
         time.sleep(1)
         return True
     except TimeoutException:
+        return False
+
+
+def quick_logged_in(driver: webdriver.Chrome) -> bool:
+    """快速判断是否已登录（不等待，用于轮询；与 02 的 quick_logged_in 相同）"""
+    try:
+        return bool(driver.execute_script("""
+            return !!(document.querySelector('#um .vwmy') ||
+                      document.querySelector('a[href*="action=logout"]'));
+        """))
+    except Exception:
         return False
 
 
@@ -85,13 +104,18 @@ def is_logged_in(driver: webdriver.Chrome) -> bool:
 
 def main() -> None:
     print("Opening login page...")
-    driver = start_browser()
+    try:
+        driver = start_browser()
+    except Exception as e:
+        print(f"Failed to start browser: {e}")
+        sys.exit(1)
 
+    # sys.exit 在 try 内触发，finally 会先关闭浏览器
     try:
         safe_get(driver, LOGIN_URL)
         if not wait_for_ready(driver, 10):
             print("Page load timed out; you may retry.")
-            return
+            sys.exit(1)
 
         if is_logged_in(driver):
             print("Login detected; closing.")
@@ -103,11 +127,12 @@ def main() -> None:
 
         while time.time() - start_ts < TIMEOUT_SECONDS:
             time.sleep(2)
-            if is_logged_in(driver):
+            if quick_logged_in(driver):
                 print("Login detected; you can close this window.")
                 return
 
         print("Timed out waiting for login; please try again.")
+        sys.exit(1)
     finally:
         try:
             driver.quit()

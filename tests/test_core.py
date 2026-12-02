@@ -177,3 +177,55 @@ def test_prune_reports_keeps_latest(tmp_path):
     rename.prune_reports(tmp_path, keep=20)
     remaining = sorted(p.name for p in tmp_path.glob("rename_report_*.txt"))
     assert len(remaining) == 20 and remaining[0] == "rename_report_20261006_120000.txt"
+
+
+def test_video_tag_and_cleanup(tmp_path):
+    rename = load_script("05_rename_mp4_files.py")
+    sub = tmp_path / "TJSP-1"
+    sub.mkdir()
+    for name in ["meina.mp4", "2.mp4", "ZXSG.jpg", "资源来自于足下时光.txt", "广告.url"]:
+        (sub / name).write_text("x", encoding="utf-8")
+    assert rename.video_tag(sub / "meina.mp4", "TJSP-1", tmp_path) == "meina"
+    assert rename.video_tag(sub / "2.mp4", "TJSP-1", tmp_path) == "2"   # 纯数字保留原编号
+    assert rename.video_tag(tmp_path / "TJSP-1_xingtan.mp4", "TJSP-1", tmp_path) == "xingtan"
+    assert rename.video_tag(tmp_path / "TJSP-1_2.mp4", "TJSP-1", tmp_path) == "2"
+    assert rename.video_tag(tmp_path / "TJSP-1.mp4", "TJSP-1", tmp_path) is None
+
+    (sub / "meina.mp4").unlink(); (sub / "2.mp4").unlink()   # 视频已被移走
+    assert rename.cleanup_folder(sub) == [] and not sub.exists()
+
+    keep = tmp_path / "TJSP-2"; keep.mkdir()
+    (keep / "ZXSG.jpg").write_text("x"); (keep / "说明.txt").write_text("x", encoding="utf-8")
+    assert rename.cleanup_folder(keep) == ["说明.txt"] and keep.exists()
+
+
+def test_forgotten_downloads():
+    from datetime import datetime
+    import status
+    now = datetime(2026, 10, 14, 12, 0)
+    records = [
+        {"tid": "1", "file_name": "OLD", "save_status": "ok", "saved_at": "2026-10-13T08:00:00"},
+        {"tid": "2", "file_name": "NEW", "save_status": "ok", "saved_at": "2026-10-14T10:00:00"},
+        {"tid": "3", "file_name": "HAVE", "save_status": "ok", "saved_at": "2026-10-13T08:00:00"},
+        {"tid": "4", "file_name": "DONE", "save_status": "ok", "saved_at": "2026-10-13T08:00:00", "unzip_status": "ok"},
+    ]
+    assert [r["tid"] for r in status.forgotten_downloads(records, {"have"}, now)] == ["1"]
+
+
+def test_dump_failure_saves_page_text(tmp_path, monkeypatch):
+    saver_mod = load_script("03_save_to_panbaidu.py")
+    monkeypatch.setattr(saver_mod, "DEBUG_DIR", tmp_path)
+
+    class FakeDriver:
+        current_url, title = "https://pan.baidu.com/s/1abc", "百度网盘"
+        def execute_script(self, _):
+            return "\n访问过于频繁，请稍后再试\n其它内容"
+        def save_screenshot(self, path):
+            Path(path).write_bytes(b"png")
+
+    saver = saver_mod.BaiduPanSaver()
+    saver.driver = FakeDriver()
+    note = saver.dump_failure({"tid": "61599"})
+    assert "访问过于频繁" in note
+    assert len(list(tmp_path.glob("61599_*.png"))) == 1
+    assert "访问过于频繁" in next(tmp_path.glob("61599_*.txt")).read_text(encoding="utf-8")
